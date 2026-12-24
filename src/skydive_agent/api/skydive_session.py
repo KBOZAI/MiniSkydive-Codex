@@ -406,7 +406,8 @@ class _SkydiveWireExecutor:
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
             use_frame = frame if is_android else (self._session.latest_app_frame or frame)
-            if verb in ("stroke", "circle", "ellipse") and not is_android:
+            # Styled overlays arrive as pen/marker. Preview native ink only in dry-run.
+            if self._session.mode == "dry-run" and verb in ("stroke", "circle", "ellipse") and not is_android:
                 pts, color, fw, fh = _build_ink_stroke(
                     cmd,
                     use_frame,

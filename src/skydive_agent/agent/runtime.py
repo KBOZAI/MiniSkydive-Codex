@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
-import math
 import time
 from typing import Any, Awaitable, Callable
 
@@ -20,7 +19,6 @@ from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
     MacOSExecutor,
-    _catmull_rom_smooth,
     capture_macos_screen,
     capture_platform_screen,
     check_macos_permissions,
@@ -145,8 +143,7 @@ class SkyDiveRuntime:
         *,
         coord_space: str = "pixel",
     ) -> tuple[ScreenFrame | None, tuple[int, int] | None]:
-        """Draw a crisp red crosshair at the last pointer target and mirror desktop overlay ink strokes
-        so closed-loop verification sees `OverlayPanel` drawings excluded from ScreenCaptureKit."""
+        """Show pointer position only. In-app ink must come from the real captured pixels."""
         if frame is None:
             return None, None
         pt: tuple[int, int] | None = None
@@ -159,8 +156,7 @@ class SkyDiveRuntime:
             if v == "drag" and "x2" in a and "y2" in a:
                 pt = (int(a["x2"]), int(a["y2"]))
                 break
-        ink_cmds = [r.command for r in step_results if r.ok and r.command.verb.lower() in ("circle", "ellipse", "stroke")]
-        if pt is None and not ink_cmds:
+        if pt is None:
             return frame, None
         try:
             with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
@@ -176,48 +172,13 @@ class SkyDiveRuntime:
                         max(0.0, min(1000.0, float(y))) / 1000.0 * max(1, h - 1),
                     )
 
-                for cmd in ink_cmds:
-                    cv = cmd.verb.lower()
-                    ca = cmd.args
-                    if cv == "circle":
-                        cx_f, cy_f = _map_xy(float(ca["cx"]), float(ca["cy"]))
-                        rx_f, _ = _map_xy(float(ca["cx"]) + float(ca["r"]), float(ca["cy"]))
-                        rad_f = max(2.0, abs(rx_f - cx_f))
-                        segs = max(16, min(72, int(ca.get("segments", 36))))
-                        pts = [(cx_f + rad_f * math.cos(2.0 * math.pi * i / segs), cy_f + rad_f * math.sin(2.0 * math.pi * i / segs)) for i in range(segs + 1)]
-                        draw.line(pts, fill=(252, 199, 46), width=5)
-                    elif cv == "ellipse":
-                        cx_f, cy_f = _map_xy(float(ca["cx"]), float(ca["cy"]))
-                        rx_f, _ = _map_xy(float(ca["cx"]) + float(ca["rx"]), float(ca["cy"]))
-                        _, ry_f = _map_xy(float(ca["cx"]), float(ca["cy"]) + float(ca["ry"]))
-                        rx_v, ry_v = max(2.0, abs(rx_f - cx_f)), max(2.0, abs(ry_f - cy_f))
-                        ang = math.radians(float(ca.get("angle", 0.0)))
-                        cs, sn = math.cos(ang), math.sin(ang)
-                        segs = max(16, min(72, int(ca.get("segments", 36))))
-                        pts = []
-                        for i in range(segs + 1):
-                            th = 2.0 * math.pi * i / segs
-                            lx, ly = rx_v * math.cos(th), ry_v * math.sin(th)
-                            pts.append((cx_f + lx * cs - ly * sn, cy_f + lx * sn + ly * cs))
-                        col = (46, 209, 122) if (cy_f > h * 0.56 and max(rx_v, ry_v) < min(w, h) * 0.11) else (245, 76, 138)
-                        draw.line(pts, fill=col, width=5)
-                    elif cv == "stroke":
-                        raw_pts = [_map_xy(float(p[0]), float(p[1])) for p in (ca.get("points") or []) if len(p) >= 2]
-                        smooth = _catmull_rom_smooth(raw_pts)
-                        if len(smooth) >= 2:
-                            dx = abs(raw_pts[-1][0] - raw_pts[0][0])
-                            dy = raw_pts[-1][1] - raw_pts[0][1]
-                            col = (46, 209, 122) if dy > max(40.0, dx * 1.1) else (56, 189, 248)
-                            draw.line(smooth, fill=col, width=5)
-
-                if pt is not None:
-                    cx_i, cy_i = int(round(_map_xy(pt[0], pt[1])[0])), int(round(_map_xy(pt[0], pt[1])[1]))
-                    rad = 14
-                    draw.ellipse((cx_i - rad - 1, cy_i - rad - 1, cx_i + rad + 1, cy_i + rad + 1), outline=(255, 255, 255), width=2)
-                    draw.ellipse((cx_i - rad, cy_i - rad, cx_i + rad, cy_i + rad), outline=(255, 32, 32), width=3)
-                    draw.line((cx_i - rad - 7, cy_i, cx_i + rad + 7, cy_i), fill=(255, 32, 32), width=2)
-                    draw.line((cx_i, cy_i - rad - 7, cx_i, cy_i + rad + 7), fill=(255, 32, 32), width=2)
-                    draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 32, 32))
+                cx_i, cy_i = int(round(_map_xy(pt[0], pt[1])[0])), int(round(_map_xy(pt[0], pt[1])[1]))
+                rad = 14
+                draw.ellipse((cx_i - rad - 1, cy_i - rad - 1, cx_i + rad + 1, cy_i + rad + 1), outline=(255, 255, 255), width=2)
+                draw.ellipse((cx_i - rad, cy_i - rad, cx_i + rad, cy_i + rad), outline=(255, 32, 32), width=3)
+                draw.line((cx_i - rad - 7, cy_i, cx_i + rad + 7, cy_i), fill=(255, 32, 32), width=2)
+                draw.line((cx_i, cy_i - rad - 7, cx_i, cy_i + rad + 7), fill=(255, 32, 32), width=2)
+                draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 32, 32))
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=65)
                 return ScreenFrame(

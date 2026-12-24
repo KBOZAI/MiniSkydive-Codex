@@ -1370,3 +1370,27 @@ def test_codex_macos_editor_dispatch_once_and_guard_followups(tmp_path, monkeypa
         assert edit.call_count == 4
 
     asyncio.run(check())
+
+
+def test_document_ink_preview_is_limited_to_dry_run(tmp_path):
+    from skydive_agent.actions.parser import parse_action_line
+
+    async def check():
+        cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(device_target="macos"))
+        cfg.context.runs_dir = str(tmp_path)
+        session = SkydiveAppSession(None, SkyDiveRuntime(cfg, llm=StubLLM(), asr=MockASR()))
+        session.emit = AsyncMock()
+        frame = session.latest_app_frame = ScreenFrame(b"frame", 800, 600, seq=1)
+        ex = session._wire_executor
+        cmd = parse_action_line("ellipse 250 120 100 30")
+        ex._local_macos.execute = AsyncMock(return_value=ActionResult(command=cmd))
+        session.mode = "drive"
+        await ex.execute(cmd, frame)
+        ex._local_macos.execute.assert_awaited_once()
+        session.emit.assert_not_awaited()
+        session.mode = "dry-run"
+        assert (await ex.execute(cmd, frame)).simulated
+        assert any(call.args[0] == "ink.draw" for call in session.emit.await_args_list)
+        ex._local_macos.execute.assert_awaited_once()
+
+    asyncio.run(check())

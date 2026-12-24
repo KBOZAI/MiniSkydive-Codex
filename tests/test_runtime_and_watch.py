@@ -93,8 +93,8 @@ def test_drawing_primitives_stroke_circle_and_mouse_hold() -> None:
     assert len(smoothed) > 6 and smoothed[0] == (0.0, 0.0) and smoothed[-1] == (100.0, 0.0)
 
 
-def test_annotate_pointer_marker_mirrors_overlay_ink_strokes() -> None:
-    """Post-action verification frames must mirror desktop overlay ink strokes (`circle`, `ellipse`, `stroke`)."""
+def test_verification_does_not_paint_expected_ink_over_actual_screenshot() -> None:
+    """A successfully dispatched drag does not mean the target app received the full stroke."""
     import io
     from PIL import Image
     from skydive_agent.actions.parser import parse_action_line
@@ -112,7 +112,7 @@ def test_annotate_pointer_marker_mirrors_overlay_ink_strokes() -> None:
     results = [ActionResult(command=c, ok=True) for c in cmds if c is not None]
     annotated, pt = SkyDiveRuntime._annotate_pointer_marker(base, results, coord_space="pixel")
     assert annotated is not None and pt is None
-    assert annotated.jpeg_bytes != base.jpeg_bytes
+    assert annotated.jpeg_bytes == base.jpeg_bytes
 
 
 # === test_proactive_watch.py ===
