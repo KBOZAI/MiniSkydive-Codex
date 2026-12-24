@@ -21,12 +21,14 @@ import time
 import uuid
 from io import BytesIO
 from typing import Any
+from urllib.parse import urlencode
 
 import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..actions.esc_monitor import GlobalEscMonitor
+from ..actions.browser import find_in_browser, navigate_browser
 from ..actions.executor import (
     ActionExecutor,
     MacOSExecutor,
@@ -384,6 +386,25 @@ class _SkydiveWireExecutor:
                 await self._session.emit("say", text=text)
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
+
+        if verb in {"browser_search", "browser_url", "browser_find"}:
+            if self._session.mode == "dry-run":
+                return ActionResult(command=cmd, simulated=True)
+            if not self._mac_codex_drive():
+                return ActionResult(command=cmd, ok=False, error="Requires macOS Codex drive mode.")
+            try:
+                text = cmd.args["text"].strip()
+                if verb == "browser_find":
+                    await find_in_browser(text)
+                else:
+                    app = cmd.args["app"]
+                    if verb == "browser_search":
+                        base = "https://www.bing.com/search?" if "edge" in app.lower() else "https://www.google.com/search?"
+                        text = base + urlencode({"q": text})
+                    await navigate_browser(app, text)
+            except Exception as exc:
+                return ActionResult(command=cmd, ok=False, error=str(exc), elapsed_ms=(time.perf_counter() - t0) * 1000)
+            return ActionResult(command=cmd, elapsed_ms=(time.perf_counter() - t0) * 1000)
 
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()

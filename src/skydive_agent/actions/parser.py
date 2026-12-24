@@ -9,7 +9,7 @@ import sys
 
 from ..types import ActionCommand
 
-_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
+_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "browser_find", "done", "escalate", "plan"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
@@ -268,6 +268,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
+        if verb in ("browser_search", "browser_url") and len(rest) == 2 and all(rest):
+            return ActionCommand(verb=verb, args={"app": rest[0], "text": rest[1]}, raw=line)
         if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
             x, y = _parse_xy(rest[0], rest[1])
             args = {"x": x, "y": y}

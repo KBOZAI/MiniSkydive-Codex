@@ -506,53 +506,24 @@ class MacOSExecutor:
             _post_mouse(Quartz.kCGEventLeftMouseUp, lx, ly, Quartz.kCGMouseButtonLeft)
             return
 
-        if verb == "ellipse":
+        if verb in ("ellipse", "circle"):
             cx, cy = _pt(args["cx"], args["cy"])
-            rx_pt, _ = _pt(float(args["cx"]) + float(args["rx"]), args["cy"])
-            _, ry_pt = _pt(args["cx"], float(args["cy"]) + float(args["ry"]))
+            rx_pt, _ = _pt(args["cx"] + args["rx" if verb == "ellipse" else "r"], args["cy"])
             rx = max(2.0, abs(rx_pt - cx))
-            ry = max(2.0, abs(ry_pt - cy))
-            rad = math.radians(float(args.get("angle", 0.0)))
+            ry = rx
+            if verb == "ellipse":
+                _, ry_pt = _pt(args["cx"], args["cy"] + args["ry"])
+                ry = max(2.0, abs(ry_pt - cy))
+            rad = math.radians(float(args.get("angle", 0)))
             ca, sa = math.cos(rad), math.sin(rad)
-            segs = max(12, min(72, int(args.get("segments", 36))))
-            pts = []
-            for i in range(segs + 1):
-                theta = 2.0 * math.pi * (i / segs)
-                lx = rx * math.cos(theta)
-                ly = ry * math.sin(theta)
-                pts.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
-            x0, y0 = pts[0]
-            _post_mouse(Quartz.kCGEventMouseMoved, x0, y0, Quartz.kCGMouseButtonLeft)
-            time.sleep(0.015)
-            _post_mouse(Quartz.kCGEventLeftMouseDown, x0, y0, Quartz.kCGMouseButtonLeft)
-            time.sleep(0.01)
-            for px, py in pts[1:]:
-                _post_mouse(Quartz.kCGEventLeftMouseDragged, px, py, Quartz.kCGMouseButtonLeft)
-                time.sleep(0.005)
-            _post_mouse(Quartz.kCGEventLeftMouseUp, x0, y0, Quartz.kCGMouseButtonLeft)
-            return
-
-        if verb == "circle":
-            cx, cy = _pt(args["cx"], args["cy"])
-            # Scale radius consistently with horizontal display scaling
-            rx_pt, _ = _pt(float(args["cx"]) + float(args["r"]), args["cy"])
-            r_px = max(2.0, abs(rx_pt - cx))
-            segs = max(12, min(72, int(args.get("segments", 36))))
-            x0, y0 = cx + r_px, cy
-            _post_mouse(Quartz.kCGEventMouseMoved, x0, y0, Quartz.kCGMouseButtonLeft)
-            time.sleep(0.015)
-            _post_mouse(Quartz.kCGEventLeftMouseDown, x0, y0, Quartz.kCGMouseButtonLeft)
-            time.sleep(0.01)
-            for i in range(1, segs + 1):
-                theta = 2.0 * math.pi * (i / segs)
-                _post_mouse(
-                    Quartz.kCGEventLeftMouseDragged,
-                    cx + r_px * math.cos(theta),
-                    cy + r_px * math.sin(theta),
-                    Quartz.kCGMouseButtonLeft,
-                )
-                time.sleep(0.006)
-            _post_mouse(Quartz.kCGEventLeftMouseUp, x0, y0, Quartz.kCGMouseButtonLeft)
+            count = max(48, min(72, int(args.get("segments", 48))))
+            points = []
+            # Trace a little beyond the starting point to close the smoothed seam.
+            for i in range(count + 1 + count // 10):
+                theta = 2 * math.pi * i / count
+                dx, dy = rx * math.cos(theta), ry * math.sin(theta)
+                points.append((cx + dx * ca - dy * sa, cy + dx * sa + dy * ca))
+            _draw_ring(points, bounds)
             return
 
         if verb == "mouse_down":
@@ -661,22 +632,25 @@ class MacOSExecutor:
             if err or value != "":
                 return False
         if cmd.verb == "type":
-            import Quartz
-
-            # Deliver one Unicode key pair to the editor's app rather than the global HID tap.
-            # Split on code point boundaries. Quartz measures lengths in UTF-16 units.
-            text = cmd.args["text"]
-            for i in range(0, len(text), 10):
-                chunk = text[i:i + 10]
-                down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
-                up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
-                Quartz.CGEventKeyboardSetUnicodeString(down, len(chunk.encode("utf-16-le")) // 2, chunk)
-                for event in (down, up):
-                    Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-                    Quartz.CGEventPostToPid(pid, event)
+            self._type_unicode(pid, cmd.args["text"])
         else:
             self._press_keys_sync(keys, pid=pid)
         return True
+
+    @staticmethod
+    def _type_unicode(pid: int, text: str) -> None:
+        import Quartz
+
+        # Deliver one Unicode key pair to the editor's app rather than the global HID tap.
+        # Split on code point boundaries. Quartz measures lengths in UTF-16 units.
+        for i in range(0, len(text), 10):
+            chunk = text[i:i + 10]
+            down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+            up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+            Quartz.CGEventKeyboardSetUnicodeString(down, len(chunk.encode("utf-16-le")) // 2, chunk)
+            for event in (down, up):
+                Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+                Quartz.CGEventPostToPid(pid, event)
 
     def _press_keys_sync(self, keys: list[str], *, pid: int | None = None) -> None:
         import Quartz
@@ -720,6 +694,38 @@ class MacOSExecutor:
             Quartz.CGEventPostToPid(pid, up)
         else:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+
+
+def _draw_ring(points: list[tuple[float, float]], bounds: tuple[float, float, float, float]) -> None:
+    """One paced drag from one event source, followed by an unobstructed verification view."""
+    import Quartz as q
+
+    source = q.CGEventSourceCreate(q.kCGEventSourceStateCombinedSessionState)
+
+    def post(kind, point):
+        event = q.CGEventCreateMouseEvent(source, kind, point, q.kCGMouseButtonLeft)
+        q.CGEventSetIntegerValueField(event, q.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+        q.CGEventSetFlags(event, q.CGEventGetFlags(event) | q.kCGEventFlagMaskNonCoalesced)
+        q.CGEventPost(q.kCGSessionEventTap, event)
+
+    point = points[0]
+    post(q.kCGEventMouseMoved, point)
+    time.sleep(0.05)
+    post(q.kCGEventLeftMouseDown, point)
+    try:
+        time.sleep(0.08)
+        for point in points[1:]:
+            post(q.kCGEventLeftMouseDragged, point)
+            time.sleep(0.045)
+        time.sleep(0.15)
+    finally:
+        post(q.kCGEventLeftMouseUp, point)
+    time.sleep(0.08)
+    ox, oy, w, h = bounds
+    right = max(x for x, _ in points)
+    left = min(x for x, _ in points)
+    x = right + 45 if right + 45 < ox + w else max(ox, left - 45)
+    post(q.kCGEventMouseMoved, (x, min(oy + h - 1, max(oy, point[1]))))
 
 
 def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:

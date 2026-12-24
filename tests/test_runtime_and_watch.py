@@ -1447,3 +1447,30 @@ def test_stream_feedback_only_reuses_new_post_action_frames(tmp_path):
         assert not rt._live_stream_frames
 
     asyncio.run(check())
+
+
+def test_codex_ring_checks_real_frame_without_an_extra_done_call(tmp_path):
+    class RingLLM(_ToggleLLM):
+        async def stream_fast_action(self, messages):
+            self.fast_messages.append(messages)
+            yield "ellipse 145 95 65 23\n"
+
+    class RingExecutor:
+        def form_guard(self):
+            return object()
+
+        async def execute(self, cmd, frame):
+            return ActionResult(command=cmd)
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.llm.dialect = "codex"
+    cfg.agent.dry_run = False
+    cfg.agent.post_action_settle_ms = 0
+    blank = _fresh_jpeg((255, 255, 255))
+    llm = RingLLM()
+    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=RingExecutor(),
+                        fresh_frame_provider=lambda seq: ScreenFrame(blank, 320, 180, seq=seq),
+                        history=HistoryStore(tmp_path, session_id="ring-review"))
+    result = asyncio.run(rt.submit_text("Circle the displayed item", wait=True))
+    assert result["status"] == "paused"  # The model reported success on a blank page.
+    assert len(llm.fast_messages) == llm.reflect_calls == 1

@@ -27,6 +27,8 @@ open app/build/MiniSkydive.app
 
 **Mac forms.** In Codex Drive mode, the app uses changes from the local screen stream and requests a fresh screenshot when needed. Codex receives still images and transcripts in turns. On accessible forms the app can execute up to eight commands in one turn for visible blank text fields, radio buttons and checkboxes in the same window. It checks focus before typing, stops the group if a control cannot be verified and reviews the screen before submission.
 
+**Browser input and PDF ink.** In Mac Codex Drive mode, prepare a blank Edge or Chrome tab. The browser search action checks the address field before and after entering the query, then submits once to Bing in Edge or Google in Chrome. Page loading can be monitored locally for up to 10 seconds after a wait request. For PDF annotation, enable the viewer’s drawing tool or ask the agent to enable it. The app draws one continuous stroke and checks the resulting screen for closure. Review placement before saving.
+
 **Repeated clicks.** For a bounded request such as “Click each new green circle 8 times” on macOS, Codex locates the first targets. Once two successive clicks confirm the same solid shape has moved, the app can track it locally in fresh screenshots. Ambiguous frames go back to Codex. Periodic reviews and Esc still apply. Use this only for simple shapes. Tracking cannot evaluate labels or complex stop conditions. To have Codex decide every click, set `codex_track_targets = false` under `[agent]` in `config.toml` and restart the backend.
 
 ---

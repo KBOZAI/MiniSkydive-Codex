@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable
 from PIL import Image, ImageDraw
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
+from ..actions.browser_load import wait_for_browser_content
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -34,6 +35,7 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from .ink import closed_ink, pad_text_ellipse
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
 from .target_tracking import TargetTracker, repeat_limit
@@ -47,7 +49,14 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
-_FORM_OUTPUT = (
+_MAC_OUTPUT = (
+    'Browser commands: for a prepared blank Edge/Chrome tab, start directly with '
+    '`browser_search "Edge" "query"` (Bing, Google on Chrome) or `browser_url "Edge" "https://..."` '
+    'for an already verified URL. Each activates the named browser, checks the address bar and submits once. '
+    'Include the requested file type in document searches and prefer the original source. '
+    'Use `browser_find "short exact text"` such as a section number to locate content in the current document. '
+    'To circle content inside a PDF first activate Draw, then use one unstyled `ellipse CX CY RX RY` '
+    'with padding around all the content. No overlay, separate drags or held mouse buttons. '
     "Guarded form entry is available. For a visible form, stream ALL independent entries now, "
     "up to 8 command lines. For each empty text field emit `click X Y` then `type \"value\"` on the next line. "
     "Click directly on the center of each required unchecked radio or checkbox, not its label. "
@@ -984,6 +993,8 @@ class SkyDiveRuntime:
                 tracker = TargetTracker(limit)
         next_click: ActionCommand | None = None
         local_count = 0
+        browser_active = False
+        browser_navigation = False
         form_factory = (getattr(self.executor, "form_guard", None)
                         if self.cfg.llm.uses_codex and not self.cfg.agent.dry_run
                         and source in ("voice", "text") and not proactive_watch and not early_partial else None)
@@ -1023,7 +1034,7 @@ class SkyDiveRuntime:
                 had_live_motion = False
                 pin_turn = False
                 form = form_factory() if form_factory and not local_click else None
-                output_rule = _FORM_OUTPUT if form else _FAST_OUTPUT
+                output_rule = _MAC_OUTPUT if form else _FAST_OUTPUT
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
@@ -1185,8 +1196,8 @@ class SkyDiveRuntime:
                         f"{think_update_note}"
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
-                        f"{recall_block}"
-                        + _FAST_OUTPUT
+                        f"{recall_block}\n"
+                        + output_rule
                     )
                     recalled_history = ""
 
@@ -1241,6 +1252,8 @@ class SkyDiveRuntime:
                         if cmd is None:
                             return
                         first_verb = step_results[0].command.verb if step_results else cmd.verb
+                        if form and step_results and (first_verb.startswith("browser_") or first_verb in {"ellipse", "circle"}):
+                            return
                         form_step = form and first_verb == "click"
                         if form and step_results and first_verb in {"click", "type", "press", "hotkey"} and (
                             not form_step or not step_results[-1].ok or len(step_results) >= 8
@@ -1267,6 +1280,8 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
+                        if form and browser_active and before_click and cmd.verb == "ellipse":
+                            cmd = pad_text_ellipse(before_click, cmd)
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1274,7 +1289,16 @@ class SkyDiveRuntime:
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
                             t_w0 = time.perf_counter()
                             wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
-                            if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
+                            # Replace repeated model polls only after it identifies a loading page.
+                            if browser_navigation and self._frame_provider and before_click and await wait_for_browser_content(
+                                before_click,
+                                lambda: self._frame_provider(self._frame_seq + 1),
+                                lambda: self._cancel_event.is_set() or self._live_speech_event.is_set(),
+                            ):
+                                # The motion queue may lag behind the latest browser frame.
+                                # Use the normal single-frame capture below.
+                                self._live_stream_frames.clear()
+                            elif not self._live_speech_event.is_set() and not self._cancel_event.is_set():
                                 if not self._live_stream_frames and not self._live_stream_notes:
                                     self._live_stream_event.clear()
                                     try:
@@ -1434,8 +1458,16 @@ class SkyDiveRuntime:
                 settle = self.cfg.agent.post_action_settle_ms / 1000.0
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
+                if form and step_results:
+                    action = step_results[-1].command
+                    if action.verb == "open_app":
+                        browser_active = action.args["text"].lower() in {"edge", "microsoft edge", "chrome", "google chrome"}
+                    elif action.verb.startswith("browser_"):
+                        browser_active = True
+                browser_navigation = bool(form and browser_active and step_results and step_results[-1].ok
+                                          and (click or action.verb in {"browser_url", "browser_search", "press"}))
                 if had_gui_action and not is_pure_wait and settle > 0 and not self.cfg.agent.dry_run:
-                    if form and tracker is None and step_results[-1].command.verb in {"click", "type", "press", "hotkey"}:
+                    if not browser_active and form and tracker is None and step_results[-1].command.verb in {"click", "type", "press", "hotkey"}:
                         # A button's mouse-up can precede navigation by several display frames.
                         # Let the actual transition wake us instead of pulling the same button again.
                         if click and form.button:
@@ -1464,6 +1496,16 @@ class SkyDiveRuntime:
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
+                verify_ink = bool(form and len(step_results) == 1 and step_results[0].ok
+                                  and step_results[0].command.verb in {"circle", "ellipse"})
+                ink_closed = None
+                if verify_ink and before_click and post_frame and post_frame_fresh:
+                    ink_closed = closed_ink(before_click, post_frame, step_results[0].command)
+                    print(f"[INK] Enclosed region detected: {ink_closed}", flush=True)
+                    if ink_closed is False:
+                        post_action_stale_note += "New ink did not enclose the requested area. Do not claim completion.\n"
+                    elif ink_closed is True:
+                        post_action_stale_note += "Ink encloses an area. Verify placement and content against the user's request.\n"
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1478,6 +1520,8 @@ class SkyDiveRuntime:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
                     consecutive_waits += 1
+                    if browser_active:
+                        burst_steps = max(0, burst_steps - 1)
                     cycle_len = 0
                     active_motion_now = had_live_motion or bool(self._live_stream_frames) or (attach_frame is not None and step > 1)
                     wait_cap = 16 if (had_live_motion or bool(self._live_stream_frames)) else 8
@@ -1491,11 +1535,17 @@ class SkyDiveRuntime:
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
                     cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
+                    # Two consecutive zoom clicks can both be productive. Still stop on a third.
+                    if (browser_active and click and cycle_len == 1 and before_click and post_frame and post_frame_fresh
+                            and recent_signatures[-3:-2] != [step_signature]
+                            and self._visual_diff_ratio(before_click.jpeg_bytes, post_frame.jpeg_bytes) > 0.03):
+                        cycle_len = 0
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
                 fast_stopped = (
                     (not step_results)
+                    or verify_ink
                     or fast_emitted_done
                     or fast_escalated
                     or (not had_gui_action)
@@ -1698,6 +1748,8 @@ class SkyDiveRuntime:
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
 
                     decision = report.decision
+                    if ink_closed is False and decision.task_completed:
+                        decision = ReflectionDecision(task_completed=False, should_continue=False)
                     self._last_reflection = decision
                     self.history.log_reflection(
                         step,
