@@ -220,6 +220,16 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
     return ActionCommand(verb=verb, args=args, raw=line)
 
 
+def valid_hold_args(args: dict) -> bool:
+    """A hold must release on its own and cannot represent a shortcut."""
+    key, ms = args.get("key"), args.get("ms")
+    return (
+        len(args) == 2 and isinstance(key, str)
+        and re.fullmatch(r"[a-z0-9]|left|right|up|down|space", key) is not None
+        and type(ms) is int and 1 <= ms <= 2000
+    )
+
+
 def parse_action_line(raw_line: str) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
@@ -229,7 +239,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             obj = json.loads(line)
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
-                return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
+                args = {k: v for k, v in obj.items() if k != "verb"}
+                if verb == "hold" and not valid_hold_args(args):
+                    return None
+                return ActionCommand(verb=verb, args=args, raw=line)
         except json.JSONDecodeError:
             pass
 
@@ -334,9 +347,20 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 },
                 raw=line,
             )
+        if verb == "follow" and len(rest) == 3:
+            x, y = _parse_xy(*rest[:2])
+            ms = int(rest[2])
+            if 100 <= ms <= 5000:
+                return ActionCommand(verb=verb, args={"x": x, "y": y, "ms": ms}, raw=line)
+            return None
+        if verb == "hold" and len(rest) == 2:
+            args = {"key": rest[0].lower(), "ms": int(rest[1])}
+            return ActionCommand(verb=verb, args=args, raw=line) if valid_hold_args(args) else None
         if verb in ("press", "hotkey") and len(rest) >= 1:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
+        if verb == "observe" and len(rest) == 1 and 300 <= int(rest[0]) <= 3000:
+            return ActionCommand(verb="wait", args={"ms": int(rest[0]), "motion": True}, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
         if verb == "noop":

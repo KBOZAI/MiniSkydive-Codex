@@ -1364,6 +1364,11 @@ def test_codex_macos_editor_dispatch_once_and_guard_followups(tmp_path, monkeypa
         # Only an ordinary, non-batched edit with no matching editor may use the app.
         assert (await ex.execute(cmd, frame)).ok
         session.request_cmd.assert_awaited_once()
+        single_key = ex._local_macos.hold_key = AsyncMock()
+        tap = ActionCommand("press", {"keys": ["space"]}, "press space")
+        assert (await ex.execute(tap, frame)).ok
+        single_key.assert_awaited_once_with("space", 20)
+        session.request_cmd.assert_awaited_once()
         session.mode = "dry-run"
         assert ex.form_guard() is None
         assert (await ex.execute(cmd, frame)).simulated

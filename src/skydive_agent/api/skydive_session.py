@@ -39,8 +39,9 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import match_instant_clear, match_instant_partial_prep
+from ..actions.parser import match_instant_clear, match_instant_partial_prep, valid_hold_args
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
+from ..agent.follow import HorizontalTarget
 from ..context.history_store import HistoryStore
 from ..llm.client import UnifiedDualModeLLM
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
@@ -361,6 +362,63 @@ class _SkydiveWireExecutor:
                 return await self.execute(cmd, frame, expected_field=field)
         return ActionResult(command=cmd, ok=False, error="Form changed or control unverified. Recheck the screen.")
 
+    async def _follow(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        """Reacquire on fresh pixels before pressing. Never leave a drag held across model turns."""
+        s = self._session
+        rt = s.runtime
+        start = time.monotonic()
+        display = s.display_id
+        x, y, ms = (cmd.args.get(k) for k in ("x", "y", "ms"))
+        if not rt.cfg.agent.codex_track_targets:
+            return ActionResult(cmd, ok=False, error="Local tracking disabled.")
+        if (not frame or rt.cfg.agent.coord_space != "pixel" or
+                not all(type(v) is int for v in (x, y, ms)) or not 100 <= ms <= 5000):
+            return ActionResult(cmd, ok=False, error="Expected follow X Y MS in pixels for 100–5000 ms.")
+        target = HorizontalTarget.acquire(frame, x, y)
+        if target is None:
+            return ActionResult(cmd, ok=False, error="No unique horizontal target. Inspect the latest frame.")
+
+        async def mouse(verb, point):
+            px, py = point
+            action = ActionCommand(verb, {"x": px, "y": py}, f"{verb} {px} {py}")
+            return await self._local_macos.execute(action, frame)
+
+        held = None
+        error = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ms / 1000
+        try:
+            while loop.time() < deadline:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        fresh = await s._capture_fresh_frame(s.latest_app_seq + 1)
+                except TimeoutError:
+                    break
+                if (not self._mac_codex_drive() or display != s.display_id or rt._cancel_event.is_set()
+                        or not rt._resume_event.is_set() or rt._live_speech_event.is_set()):
+                    error = "Tracking interrupted."
+                    break
+                point = target.locate(SkyDiveRuntime._downscale_frame(fresh, frame.width)) if fresh else None
+                if not point:
+                    error = "Target lost. Check the screen."
+                    break
+                if point != held:
+                    verb = "drag_move" if held else "mouse_down"
+                    held = point
+                    res = await mouse(verb, held)
+                    if not res.ok:
+                        error = res.error
+                        break
+                await asyncio.sleep(min(.035, max(0, deadline - loop.time())))
+        finally:
+            if held:
+                release = await mouse("mouse_up", held)
+                if not release.ok:
+                    error = release.error
+        if not held and not error:
+            error = "No fresh frame before deadline."
+        return ActionResult(cmd, ok=not error, error=error, elapsed_ms=(time.monotonic() - start) * 1000)
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, expected_field: Any = None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
@@ -387,11 +445,15 @@ class _SkydiveWireExecutor:
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
-        if verb in {"browser_search", "browser_url", "browser_find"}:
+        if verb in {"hold", "follow", "browser_search", "browser_url", "browser_find"}:
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, simulated=True)
             if not self._mac_codex_drive():
                 return ActionResult(command=cmd, ok=False, error="Requires macOS Codex drive mode.")
+            if verb == "hold":
+                return await self._local_macos.execute(cmd, frame)
+            if verb == "follow":
+                return await self._follow(cmd, frame)
             try:
                 text = cmd.args["text"].strip()
                 if verb == "browser_find":
@@ -542,11 +604,18 @@ class _SkydiveWireExecutor:
         reply = None
         if self._mac_codex_drive() and verb in {"type", "press", "hotkey"}:
             try:
-                if await asyncio.to_thread(self._local_macos.edit_focused_text, cmd, expected_field=expected_field):
+                keys = cmd.args.get("keys", [])
+                # A global key tap can generate two keydowns in browser canvases.
+                # Deliver the pair once to the foreground PID, as for a timed hold.
+                if (verb == "press" and len(keys) == 1 and expected_field is None
+                        and valid_hold_args({"key": keys[0], "ms": 20})):
+                    await self._local_macos.hold_key(keys[0], 20)
+                    reply = {"ok": True}
+                elif await asyncio.to_thread(self._local_macos.edit_focused_text, cmd, expected_field=expected_field):
                     reply = {"ok": True}
                     print(f"[INPUT] Focused editor handled {verb}", flush=True)
             except Exception as exc:
-                reply = {"ok": False, "error": f"Editor input failed: {exc}"}
+                reply = {"ok": False, "error": f"Focused input failed: {exc}"}
         if reply is None and expected_field is not None:
             reply = {"ok": False, "error": "No matching empty focused field. Recheck the screen."}
         if reply is None:

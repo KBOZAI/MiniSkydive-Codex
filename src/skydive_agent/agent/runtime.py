@@ -38,7 +38,7 @@ from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision
 from .ink import closed_ink, pad_text_ellipse
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
-from .target_tracking import TargetTracker, repeat_limit
+from .target_tracking import TargetTracker, changed_at_click, repeat_limit
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -50,6 +50,11 @@ _FAST_OUTPUT = (
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
 _MAC_OUTPUT = (
+    "When tracking an object through movement or swaps, use `observe 2400` to collect a chronological "
+    "sequence locally in ONE step (300–3000 ms). Follow the target between frames. Prefer this to repeated "
+    "waits or moving the pointer to watch. For short reaction windows, act immediately. "
+    "For continuous keyboard control use `hold KEY MS` (one letter, digit, arrow or space for 1–2000 ms, "
+    "then automatically release). Choose duration for the distance. A press is only a tap. "
     'Browser commands: for a prepared blank Edge/Chrome tab, start directly with '
     '`browser_search "Edge" "query"` (Bing, Google on Chrome) or `browser_url "Edge" "https://..."` '
     'for an already verified URL. Each activates the named browser, checks the address bar and submits once. '
@@ -62,6 +67,11 @@ _MAC_OUTPUT = (
     "Click directly on the center of each required unchecked radio or checkbox, not its label. "
     "Stop BEFORE any button, navigation, or submission. Inspect the next screenshot first. "
     "For all other actions: " + _FAST_OUTPUT
+)
+_FOLLOW_OUTPUT = (
+    "For a requested drag following a bright card moving horizontally, use `follow X Y MS` "
+    "at its current content center for 100–5000 ms. It reacquires, presses, tracks locally, "
+    "then releases. End before a target change. Prefer this to separate mouse_down/move turns. "
 )
 
 
@@ -454,6 +464,33 @@ class SkyDiveRuntime:
             except TimeoutError:
                 break
         return None
+
+    async def _observe_motion(self, ms: int, *, until_changed: ScreenFrame | None = None) -> None:
+        """Sample a trajectory, or wake on a changed screen without returning stale frames."""
+        end = time.monotonic() + ms / 1000
+        while not self._cancel_event.is_set() and not self._live_speech_event.is_set():
+            left = end - time.monotonic()
+            if left <= 0 or not self._resume_event.is_set():
+                break
+            try:
+                async with asyncio.timeout(left):
+                    frame = await self._fresh_frame_provider(self._frame_seq + 1)
+            except TimeoutError:
+                break
+            if not frame:
+                break
+            if until_changed:
+                # A normal wait asks for current state. Old frames queued during inference
+                # can already be seconds out of date by the time the action arrives.
+                self._live_stream_frames.clear()
+            if not self._live_stream_frames or self._live_stream_frames[-1].ts < frame.ts:
+                self.push_live_stream_update(frame=frame)
+            if until_changed and self._visual_diff_ratio(until_changed.jpeg_bytes, frame.jpeg_bytes) >= .003:
+                break
+            try:
+                await asyncio.wait_for(self._live_speech_event.wait(), min(.14, max(0, end - time.monotonic())))
+            except TimeoutError:
+                pass
 
     async def _capture_post_action_frame(
         self,
@@ -1035,6 +1072,8 @@ class SkyDiveRuntime:
                 pin_turn = False
                 form = form_factory() if form_factory and not local_click else None
                 output_rule = _MAC_OUTPUT if form else _FAST_OUTPUT
+                if form and self.cfg.agent.codex_track_targets:
+                    output_rule = _FOLLOW_OUTPUT + output_rule
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
@@ -1122,7 +1161,15 @@ class SkyDiveRuntime:
                     motion_note = ""
                     if len(live_frames) >= 2:
                         had_live_motion = True
-                        attach_frame, attach_extra_frames = self._sample_motion_frames(live_frames, max_frames=5)
+                        burst = pending_fast_summary.startswith("observe ")
+                        if burst and form and self._visual_diff_ratio(
+                            live_frames[0].jpeg_bytes, live_frames[-1].jpeg_bytes
+                        ) > .01:
+                            # An observed transition can separate two rounds with the same valid key.
+                            recent_signatures.clear()
+                        attach_frame, attach_extra_frames = self._sample_motion_frames(
+                            live_frames, max_frames=10 if burst else 5
+                        )
                         shown_frames = ([attach_frame] if attach_frame else []) + attach_extra_frames
                         seq_desc = " -> ".join(f"seq={f.seq}@{f.ts_str}" for f in shown_frames)
                         motion_note = (
@@ -1252,6 +1299,8 @@ class SkyDiveRuntime:
                         if cmd is None:
                             return
                         first_verb = step_results[0].command.verb if step_results else cmd.verb
+                        if step_results and (first_verb in {"hold", "follow"} or cmd.verb in {"hold", "follow"}):
+                            return
                         if form and step_results and (first_verb.startswith("browser_") or first_verb in {"ellipse", "circle"}):
                             return
                         form_step = form and first_verb == "click"
@@ -1290,7 +1339,9 @@ class SkyDiveRuntime:
                             t_w0 = time.perf_counter()
                             wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
                             # Replace repeated model polls only after it identifies a loading page.
-                            if browser_navigation and self._frame_provider and before_click and await wait_for_browser_content(
+                            if form and cmd.args.get("motion") and self._fresh_frame_provider:
+                                await self._observe_motion(min(3000, int(cmd.args["ms"])))
+                            elif browser_navigation and self._frame_provider and before_click and await wait_for_browser_content(
                                 before_click,
                                 lambda: self._frame_provider(self._frame_seq + 1),
                                 lambda: self._cancel_event.is_set() or self._live_speech_event.is_set(),
@@ -1298,6 +1349,8 @@ class SkyDiveRuntime:
                                 # The motion queue may lag behind the latest browser frame.
                                 # Use the normal single-frame capture below.
                                 self._live_stream_frames.clear()
+                            elif form and self._fresh_frame_provider and before_click and not browser_navigation:
+                                await self._observe_motion(wait_ms, until_changed=before_click)
                             elif not self._live_speech_event.is_set() and not self._cancel_event.is_set():
                                 if not self._live_stream_frames and not self._live_stream_notes:
                                     self._live_stream_event.clear()
@@ -1323,6 +1376,11 @@ class SkyDiveRuntime:
                                 ok=True,
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
+                        elif cmd.verb in {"hold", "follow"}:
+                            if form and latest_attached and not self._live_speech_event.is_set():
+                                res = await self.executor.execute(cmd, latest_attached)
+                            else:
+                                res = ActionResult(cmd, ok=False, error="Requires an active macOS Codex screen.")
                         elif form_step:
                             res = await self.executor.execute_form_step(cmd, self._latest_frame, form, not step_results)
                         else:
@@ -1520,7 +1578,7 @@ class SkyDiveRuntime:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
                     consecutive_waits += 1
-                    if browser_active:
+                    if browser_active or form:
                         burst_steps = max(0, burst_steps - 1)
                     cycle_len = 0
                     active_motion_now = had_live_motion or bool(self._live_stream_frames) or (attach_frame is not None and step > 1)
@@ -1535,11 +1593,13 @@ class SkyDiveRuntime:
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
                     cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
-                    # Two consecutive zoom clicks can both be productive. Still stop on a third.
-                    if (browser_active and click and cycle_len == 1 and before_click and post_frame and post_frame_fresh
-                            and recent_signatures[-3:-2] != [step_signature]
-                            and self._visual_diff_ratio(before_click.jpeg_bytes, post_frame.jpeg_bytes) > 0.03):
-                        cycle_len = 0
+                    # Verify progress on two identical clicks. The third still forces review.
+                    if (click and cycle_len == 1 and before_click and post_frame and post_frame_fresh
+                            and recent_signatures[-3:-2] != [step_signature]):
+                        if browser_active and self._visual_diff_ratio(before_click.jpeg_bytes, post_frame.jpeg_bytes) > 0.03:
+                            cycle_len = 0
+                        elif form and not form.button and changed_at_click(before_click, post_frame, click):
+                            cycle_len = 0
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)

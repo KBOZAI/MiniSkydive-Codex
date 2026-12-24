@@ -15,6 +15,7 @@ from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from .esc_monitor import SYNTHETIC_EVENT_TAG
+from .parser import valid_hold_args
 
 # Common Chinese/English macOS application aliases -> macOS .app bundle names
 APP_ALIASES: dict[str, str] = {
@@ -337,7 +338,12 @@ class MacOSExecutor:
                     "Enable your Terminal/Python in System Settings -> Privacy & Security -> Accessibility."
                 )
 
-            await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
+            if verb == "hold":
+                if not valid_hold_args(cmd.args):
+                    raise ValueError("hold requires a single letter, digit, arrow or space and 1-2000 ms")
+                await self.hold_key(cmd.args["key"], cmd.args["ms"])
+            else:
+                await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
         except Exception as exc:
             return ActionResult(
@@ -425,9 +431,10 @@ class MacOSExecutor:
                 Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, click_state)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
-        if verb == "move":
+        if verb in {"move", "drag_move"}:
             px, py = _pt(args["x"], args["y"])
-            _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
+            event = Quartz.kCGEventLeftMouseDragged if verb == "drag_move" else Quartz.kCGEventMouseMoved
+            _post_mouse(event, px, py, Quartz.kCGMouseButtonLeft)
             return
 
         if verb == "click":
@@ -651,6 +658,25 @@ class MacOSExecutor:
             for event in (down, up):
                 Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
                 Quartz.CGEventPostToPid(pid, event)
+
+    @staticmethod
+    async def hold_key(key: str, ms: int) -> None:
+        import Quartz
+        from AppKit import NSWorkspace
+
+        # Send the release to the same process even if focus changes during the hold.
+        pid = NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier()
+        code = MAC_KEYCODES[key]
+        down = Quartz.CGEventCreateKeyboardEvent(None, code, True)
+        up = Quartz.CGEventCreateKeyboardEvent(None, code, False)
+        for event in (down, up):
+            Quartz.CGEventSetFlags(event, 0)
+            Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+        Quartz.CGEventPostToPid(pid, down)
+        try:
+            await asyncio.sleep(ms / 1000)
+        finally:
+            Quartz.CGEventPostToPid(pid, up)
 
     def _press_keys_sync(self, keys: list[str], *, pid: int | None = None) -> None:
         import Quartz

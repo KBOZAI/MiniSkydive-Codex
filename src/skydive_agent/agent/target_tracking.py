@@ -10,6 +10,17 @@ from PIL import Image, ImageChops
 from ..types import ActionCommand, ScreenFrame
 
 
+def changed_at_click(before: ScreenFrame, after: ScreenFrame, click: ActionCommand) -> bool:
+    """Require a substantial local color transition, not a cursor or animation elsewhere."""
+    if before.ts >= after.ts or (before.width, before.height) != (after.width, after.height):
+        return False
+    x, y = click.args["x"], click.args["y"]
+    box = (x - 10, y - 10, x + 10, y + 10)
+    with Image.open(io.BytesIO(before.jpeg_bytes)) as a, Image.open(io.BytesIO(after.jpeg_bytes)) as b:
+        delta = ImageChops.difference(a.crop(box).convert("RGB"), b.crop(box).convert("RGB"))
+        return np.median(np.asarray(delta).max(axis=2)) > 55
+
+
 def repeat_limit(goal: str) -> int:
     """Require an explicit count and a request to click each newly appearing shape."""
     counts = re.findall(r"(?<![\d.])(\d+)\s*(?:次|times?\b|hits?\b|clicks?\b)", goal, re.I)

@@ -75,3 +75,37 @@ def test_local_steps_respect_count_and_return_control_to_codex(tmp_path):
     assert calls == [0, 0, 1, 4]
     assert clicks == points[:4]
     assert len(result["steps"]) == 6
+
+
+def test_second_click_progress_is_local():
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.agent.target_tracking import changed_at_click
+
+    click = parse_action_line("click 100 50")
+    before = frame(100)
+    assert changed_at_click(before, frame(100, color="red"), click)
+    assert not changed_at_click(before, frame(100, 250), click)
+
+
+def test_motion_observation_and_ordinary_wait_use_fresh_pixels(tmp_path):
+    from skydive_agent.actions.parser import parse_action_line
+
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        captures = iter([frame(120), frame(140), None, frame(180)])
+        async def grab(seq):
+            return next(captures)
+        rt = SkyDiveRuntime(cfg, llm=None, asr=MockASR(), fresh_frame_provider=grab,
+                            history=HistoryStore(tmp_path, session_id="observe"))
+        try:
+            cmd = parse_action_line("observe 1000")
+            assert cmd.verb == "wait" and cmd.args["motion"]
+            await rt._observe_motion(cmd.args["ms"])
+            assert len(rt._live_stream_frames) == 2
+            await rt._observe_motion(500, until_changed=frame(100))
+            assert [f.jpeg_bytes for f in rt._live_stream_frames] == [frame(180).jpeg_bytes]
+            rt._live_speech_event.set()
+            await rt._observe_motion(300)
+        finally:
+            await rt.aclose()
+    asyncio.run(run())
