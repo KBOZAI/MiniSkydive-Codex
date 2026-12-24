@@ -168,6 +168,7 @@ class AgentConfig:
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
     post_action_settle_ms: int = 250
     post_action_fresh_timeout_ms: int = 400
+    codex_track_targets: bool = True
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)
     proactive_screen_watch: bool = False

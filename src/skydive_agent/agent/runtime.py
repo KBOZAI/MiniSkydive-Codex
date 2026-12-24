@@ -38,6 +38,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
+from .target_tracking import TargetTracker, repeat_limit
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -944,6 +945,10 @@ class SkyDiveRuntime:
                 or (time.time() - self._latest_frame.ts) >= 3.0
             )
             initial_frame = self._latest_frame if not fresh_needed else await asyncio.to_thread(self._capture_if_enabled, "initial")
+        elif (self.cfg.llm.uses_codex and self._fresh_frame_provider is not None
+              and not self.cfg.agent.dry_run and not proactive_watch):
+            # A cached stream frame can still show the previous window or task.
+            initial_frame, _ = await self._capture_post_action_frame("initial", fresh_after=time.time())
         elif self._frame_provider is not None or self.cfg.agent.auto_capture_screen or self._latest_frame is None:
             # If the user just had a fresh frame recorded (< 2.0s ago, e.g. from partial speech or live stream)
             # and the screen has NOT visually changed, reuse it to hit 100% KV cache without re-uploading a 200KB JPEG.
@@ -981,6 +986,15 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
+        tracker = None
+        if (self.cfg.llm.uses_codex and self.cfg.agent.codex_track_targets and not self.cfg.agent.dry_run
+                and source in ("voice", "text") and not proactive_watch and not early_partial
+                and self._fresh_frame_provider and self.cfg.agent.coord_space == "pixel"
+                and self._resolved_target() == "macos"):
+            if limit := repeat_limit(goal):
+                tracker = TargetTracker(limit)
+        next_click: ActionCommand | None = None
+        local_count = 0
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -996,6 +1010,12 @@ class SkyDiveRuntime:
                     break
                 step += 1
                 burst_steps += 1
+                # A live screen-change note is expected when a target moves. A speech
+                # interruption invalidates the goal, even if its new words are not final yet.
+                if self._live_speech_event.is_set() or not self._resume_event.is_set():
+                    tracker = None
+                    next_click = None
+                local_click, next_click = next_click, None
 
                 # ============================================================
                 # (a) FAST NO-COT ACTION PHASE (Closed Loop):
@@ -1176,8 +1196,15 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
+                # Use unmarked pixels, not the red pointer added to model images.
+                before_click = self._latest_frame
+                if had_live_motion or before_click is None or time.time() - before_click.ts > 0.4:
+                    local_click = None
+                if local_click is None and local_count:
+                    fast_user_text += f"\nThe local tracker made {local_count} additional clicks. Check current progress."
+                    local_count = 0
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
-                if latest_attached is not None:
+                if latest_attached is not None and local_click is None:
                     self._last_visual_seq_seen = latest_attached.seq
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
@@ -1189,7 +1216,10 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
 
-                if ephemeral_probe:
+                if local_click:
+                    # Keep local steps in the action log without replaying images as model turns.
+                    action_messages = []
+                elif ephemeral_probe:
                     action_messages = self.memory.messages_with_ephemeral_user(
                         fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None
                     )
@@ -1216,6 +1246,8 @@ class SkyDiveRuntime:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
+                        if local_click and (not self._resume_event.is_set() or self._live_speech_event.is_set()):
+                            continue
                         if not self._resume_event.is_set():
                             try:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
@@ -1274,7 +1306,10 @@ class SkyDiveRuntime:
 
                 worker = asyncio.create_task(executor_worker())
                 try:
-                    if step == 1 and instant_clear:
+                    if local_click:
+                        raw_chunks.append(local_click.raw + " # local target tracking")
+                        cmd_queue.put_nowait(local_click)
+                    elif step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
                     else:
@@ -1300,7 +1335,7 @@ class SkyDiveRuntime:
                         else "# interrupted by user before any action executed"
                     )
                     self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
-                    if not ephemeral_probe or executed_lines:
+                    if not local_click and (not ephemeral_probe or executed_lines):
                         if ephemeral_probe:
                             _commit_ephemeral_user()
                         self.memory.append_assistant(partial_reply, tag=f"fast_interrupted_step_{step}")
@@ -1310,8 +1345,9 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
-                fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
-                ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
+                local_step = bool(local_click or (instant_clear and step == 1))
+                fast_usage = {} if local_step else dict(self.llm.last_usage)
+                ttft_ms = 0.0 if local_step else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
@@ -1367,7 +1403,10 @@ class SkyDiveRuntime:
 
                 if ephemeral_probe:
                     _commit_ephemeral_user()
-                self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
+                if local_click and step_results:
+                    local_count += 1
+                elif not local_click:
+                    self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
 
                 if proactive_watch and step == 1 and has_real_action:
                     acted_any = True
@@ -1385,8 +1424,13 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                click = (step_results[0].command if len(step_results) == 1 and step_results[0].ok
+                         and not step_results[0].simulated and step_results[0].command.verb == "click"
+                         and step_results[0].command.args.get("button", "left") == "left" else None)
+                settle = self.cfg.agent.post_action_settle_ms / 1000.0
+                if had_gui_action and not is_pure_wait and settle > 0 and not self.cfg.agent.dry_run:
+                    # Allow the full transition delay until a moving shape is confirmed.
+                    await asyncio.sleep(min(settle, 0.09) if local_click else settle)
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
@@ -1398,6 +1442,13 @@ class SkyDiveRuntime:
                             f"after_step_{step}",
                             fresh_after=time.time(),
                         )
+                if tracker and tracker.remaining > 0:
+                    if is_pure_wait:
+                        tracker.expected = None
+                    elif click and before_click and post_frame and post_frame_fresh:
+                        next_click = tracker.follow(before_click, post_frame, click)
+                    else:
+                        tracker = None
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
@@ -1462,6 +1513,11 @@ class SkyDiveRuntime:
                         "reflection": None,
                     })
                     continue
+
+                next_click = None
+                local_count = 0  # The verifier receives the complete burst of action results.
+                if tracker:
+                    tracker.expected = None
 
                 # Smart reflection policy:
                 #   - A successful overlay-only turn is complete even in always-reflect mode.

@@ -127,3 +127,21 @@ def test_codex_interruption_drops_old_thread_not_login(monkeypatch):
         assert methods.count("thread/start") == 2 and "thread/unsubscribe" in methods
         await llm.aclose()
     asyncio.run(run())
+
+
+def test_codex_releases_only_complete_command_before_accounting(monkeypatch):
+    async def run():
+        server = AppServer()
+        llm = client(monkeypatch, server)
+        stream = llm.stream_fast_action([SYSTEM, GOAL])
+        assert await anext(stream) == "click 1 2\n"
+        server.event("item/agentMessage/delta", delta="click 34 5")
+        assert await anext(stream) == "click 34 5"
+        server.event("item/agentMessage/delta", delta="67")
+        server.event("item/completed", item={"type": "agentMessage", "text": "click 1 2\nclick 34 567"})
+        assert await anext(stream) == "67"
+        assert await anext(stream) == "\n"
+        server.finish()
+        assert [chunk async for chunk in stream] == []
+        await llm.aclose()
+    asyncio.run(run())

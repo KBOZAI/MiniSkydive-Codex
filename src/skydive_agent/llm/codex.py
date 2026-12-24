@@ -184,6 +184,13 @@ class CodexSession:
                                 self.ttft_ms = (time.perf_counter() - started) * 1000
                             chunks.append(p["delta"])
                             yield p["delta"]
+                        elif method == "item/completed" and chunks and not chunks[-1].endswith("\n"):
+                            # A completed message ends a command line. Let the executor start
+                            # during turn accounting, never on an incomplete coordinate delta.
+                            item = p["item"]
+                            if (item["type"] == "agentMessage" and item.get("phase") != "commentary"
+                                    and item.get("text") == "".join(chunks)):
+                                yield "\n"
                 reply = "".join(chunks).strip()
                 if not reply:
                     raise RuntimeError("Codex returned no action text.")
