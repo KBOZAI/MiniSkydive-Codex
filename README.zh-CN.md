@@ -1,3 +1,36 @@
+# MiniSkydive for Codex
+
+[English](README.md) · [原项目 MiniSkydive](https://github.com/MiG-NJU/MiniSkydive)
+
+这个分支给 Mac 版新增了 **Codex (ChatGPT)**。SenseVoice-Small 在本机识别语音，Codex 负责看屏、决定动作和复核结果，使用 ChatGPT 账号的 Codex 额度。搭配本地语音无需 API Key。
+
+### 在 Mac 上运行
+
+准备 macOS 14 或更高版本、Xcode 命令行工具、Python 3.11+ 或 uv，以及[官方 Codex CLI](https://github.com/openai/codex)。已测试 CLI 0.179 和 0.180。若旧版 MiniSkydive 和本地服务正在运行，请先退出。
+
+```sh
+git clone https://github.com/KBOZAI/MiniSkydive-Codex.git
+cd MiniSkydive-Codex
+codex login status
+# 尚未登录时运行 codex login，选择用 ChatGPT 登录
+./install.sh
+open app/build/MiniSkydive.app
+```
+
+1. 在 **Settings → API & Model → Protocol** 选择 **Codex (ChatGPT)**。模型留空时跟随 CLI 默认设置，也可以填账号支持的视觉模型，例如 `gpt-6.1-terra`。
+2. 语音识别选择 **Local**，点 **Save & Apply**。首次本地转写可能需要下载模型。首次试用建议在 General 中关闭 **Allow desktop control (Drive mode)**，先模拟操作。按 **Esc** 可打断。
+3. 如果只启动后端，可运行 `.venv/bin/skydive-agent serve --dialect codex --asr-mode local --dry-run`。
+
+**隐私和额度**　选择本地识别后，麦克风音频留在本机。截图、转写文字和相关历史会发给 Codex。MiniSkydive 还会在本地保存会话记录。程序在发送截图前检查 ChatGPT 登录和工具隔离状态，由 MiniSkydive 执行桌面操作。此模式禁用内置 Shell 执行，登录失败也不会切到付费 API。
+
+**响应速度**　应用提前建立 Codex 会话，收到完整的动作行就可以执行。连续操作时只传新增内容，保留 MiniSkydive 边听边处理的机制。实际延迟取决于模型、网络和账户限制。这条路径不包含 OpenAI 原版 Skydive 或 Realtime 音频服务。
+
+---
+
+## 上游项目说明
+
+下方评测和安装包都来自上游项目。要使用 Codex 模式，请按上方步骤从本仓库源码构建。
+
 <div align="center">
   <a href="https://miniskydive.github.io"><img src="assets/banner.png" width="100%" alt="MiniSkydive — 对 OpenAI Skydive 的开源探索" /></a>
   <p><strong>You Speak, I Act</strong> — 开源的 Skydive 风格桌面 Agent</p>

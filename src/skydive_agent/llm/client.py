@@ -15,12 +15,14 @@ import json
 import os
 import time
 import uuid
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Protocol
 
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from .codex import CodexSession
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -64,6 +66,7 @@ class UnifiedDualModeLLM:
         session_id: str | None = None,
     ):
         self.cfg = cfg
+        self.codex = CodexSession(cfg)
         self.session_id: str = session_id or f"s_{uuid.uuid4().hex[:16]}"
         _ensure_loopback_no_proxy()
         self._owns_client = http_client is None
@@ -227,6 +230,15 @@ class UnifiedDualModeLLM:
         return payload
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        if self.cfg.uses_codex:
+            self.last_usage = {}
+            self.last_ttft_ms = None
+            async with aclosing(self.codex.stream(messages, "low")) as stream:
+                async for delta in stream:
+                    self.last_ttft_ms = self.codex.ttft_ms
+                    yield delta
+            self.last_usage = self.codex.usage
+            return
         await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
@@ -288,6 +300,14 @@ class UnifiedDualModeLLM:
                 raise
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        if self.cfg.uses_codex:
+            t0 = time.perf_counter()
+            chunks = [text async for text in self.codex.stream(messages, self.cfg.reflect_reasoning_effort)]
+            self.last_usage = self.codex.usage
+            return LLMCallResult(
+                content="".join(chunks).strip(), elapsed_ms=(time.perf_counter() - t0) * 1000,
+                ttft_ms=self.codex.ttft_ms, usage=self.last_usage,
+            )
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
@@ -366,6 +386,8 @@ class UnifiedDualModeLLM:
         """
         import asyncio
 
+        if self.cfg.uses_codex:
+            return 0.0
         await self._ensure_dedup_probe()
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
@@ -395,6 +417,8 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        if self.cfg.uses_codex:
+            return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"
             resp = await self._client.get(url, headers=self._headers(), timeout=3.0)
@@ -415,6 +439,7 @@ class UnifiedDualModeLLM:
 
     async def release_remote_session(self) -> None:
         """Best-effort cleanup of this session's image-dedup bucket on the remote proxy."""
+        await self.codex.close()
         if not self._dedup_enabled or not self._uploaded_img_keys:
             return
         try:

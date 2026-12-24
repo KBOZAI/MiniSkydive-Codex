@@ -69,7 +69,9 @@ final class MiniSkydiveViewModel: ObservableObject {
     }
 
     // Vision LLM / Realtime API + ASR API config
-    @Published var llmDialect: String = "deepseek" // "deepseek" (HTTP VLM) | "openai_realtime" | "gemini_live"
+    @Published var llmDialect: String = "deepseek"
+    @Published var codexModel: String = ""
+    var usesCodex: Bool { llmDialect == "codex" }
     @Published var llmBaseURL: String = ""
     @Published var llmModel: String = ""
     @Published var llmTokenInput: String = ""
@@ -113,13 +115,15 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
-        self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
+        let savedDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
+        self.llmDialect = savedDialect
+        self.codexModel = defaults.string(forKey: "ms.saved.codexModel") ?? ""
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
         self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "local"
         self.asrEndpoint = defaults.string(forKey: "ms.saved.asrEndpoint") ?? "https://api.siliconflow.cn/v1/audio/transcriptions"
         self.asrModel = defaults.string(forKey: "ms.saved.asrModel") ?? "FunAudioLLM/SenseVoiceSmall"
-        self.hasSavedLLMToken = KeychainStore.load(account: llmKeyAccount) != nil
+        self.hasSavedLLMToken = savedDialect != "codex" && KeychainStore.load(account: llmKeyAccount) != nil
         self.hasSavedASRToken = KeychainStore.load(account: asrKeyAccount) != nil
 
         let url = URL(string: savedWS) ?? URL(string: MiniSkydiveConstants.defaultBrainWSURL)!
@@ -210,14 +214,19 @@ final class MiniSkydiveViewModel: ObservableObject {
         connectionNote = "Starting local runtime..."
 
         var env: [String: String] = [:]
-        if let savedDialect = defaults.string(forKey: "ms.saved.llmDialect"), !savedDialect.isEmpty {
-            env["SKYDIVE_DS_LLM_DIALECT"] = savedDialect
+        let savedDialect = defaults.string(forKey: "ms.saved.llmDialect")
+        if let savedDialect, !savedDialect.isEmpty {
+            env["SKYDIVE_DS_DIALECT"] = savedDialect
         }
-        if let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL"), !savedURL.isEmpty {
-            env["SKYDIVE_API_BASE_URL"] = savedURL
-        }
-        if let savedModel = defaults.string(forKey: "ms.saved.llmModel"), !savedModel.isEmpty {
-            env["SKYDIVE_MODEL"] = savedModel
+        if savedDialect == "codex" {
+            let model = defaults.string(forKey: "ms.saved.codexModel") ?? ""
+            env["SKYDIVE_MODEL"] = model.isEmpty ? "default" : model
+        } else {
+            env["SKYDIVE_API_BASE_URL"] = defaults.string(forKey: "ms.saved.llmBaseURL")
+            env["SKYDIVE_MODEL"] = defaults.string(forKey: "ms.saved.llmModel")
+            if let token = KeychainStore.load(account: llmKeyAccount) {
+                env["SKYDIVE_API_TOKEN"] = Self.sanitizeASCIIIdentifier(token)
+            }
         }
         if let savedASRMode = defaults.string(forKey: "ms.saved.asrMode"), !savedASRMode.isEmpty {
             env["SKYDIVE_ASR_MODE"] = savedASRMode
@@ -227,12 +236,6 @@ final class MiniSkydiveViewModel: ObservableObject {
         }
         if let savedASRModel = defaults.string(forKey: "ms.saved.asrModel"), !savedASRModel.isEmpty {
             env["SKYDIVE_ASR_MODEL"] = savedASRModel
-        }
-        if let llmTok = KeychainStore.load(account: llmKeyAccount) {
-            let cleanTok = Self.sanitizeASCIIIdentifier(llmTok)
-            if !cleanTok.isEmpty {
-                env["SKYDIVE_API_TOKEN"] = cleanTok
-            }
         }
         if let asrTok = KeychainStore.load(account: asrKeyAccount) {
             let cleanAsrTok = Self.sanitizeASCIIIdentifier(asrTok)
@@ -265,13 +268,21 @@ final class MiniSkydiveViewModel: ObservableObject {
         }
     }
 
+    private func loadModelSettings(_ cfg: BackendRuntimeConfig) {
+        llmDialect = cfg.llmDialect
+        if usesCodex {
+            codexModel = cfg.llmModel == "default" ? "" : cfg.llmModel
+        } else {
+            llmBaseURL = cfg.llmBaseURL
+            llmModel = cfg.llmModel
+            hasSavedLLMToken = cfg.llmHasToken
+        }
+    }
+
     func syncConfigFromBackend() async {
         Task { await syncDeviceFromBackend(scanADB: false) }
         guard let cfg = await SkydiveSessionClient.fetchRuntimeConfig(wsURL: parsedWSURL) else { return }
-        llmDialect = cfg.llmDialect
-        llmBaseURL = cfg.llmBaseURL
-        llmModel = cfg.llmModel
-        hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
+        loadModelSettings(cfg)
         virtualCursorEnabled = cfg.virtualCursor
         asrMode = cfg.asrMode
         asrEndpoint = cfg.asrEndpoint
@@ -341,7 +352,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         llmModel = Self.sanitizeASCIIIdentifier(llmModel)
         asrEndpoint = Self.sanitizeASCIIIdentifier(asrEndpoint)
         asrModel = Self.sanitizeASCIIIdentifier(asrModel)
-        let newLLMTok = Self.sanitizeASCIIIdentifier(llmTokenInput)
+        let newLLMTok = usesCodex ? "" : Self.sanitizeASCIIIdentifier(llmTokenInput)
         let newASRTok = Self.sanitizeASCIIIdentifier(asrTokenInput)
 
         if clearLLMToken {
@@ -369,13 +380,16 @@ final class MiniSkydiveViewModel: ObservableObject {
 
         let effectiveLLMTok: String? = clearLLMToken ? nil : (newLLMTok.isEmpty ? nil : newLLMTok)
         let effectiveASRTok: String? = clearASRToken ? nil : (newASRTok.isEmpty ? nil : newASRTok)
+        let dialect = llmDialect
+        let url = usesCodex ? "" : llmBaseURL
+        let model = usesCodex ? Self.sanitizeASCIIIdentifier(codexModel) : llmModel
 
         Task {
             let result = await SkydiveSessionClient.postRuntimeConfig(
                 wsURL: parsedWSURL,
-                llmDialect: llmDialect,
-                llmBaseURL: llmBaseURL,
-                llmModel: llmModel,
+                llmDialect: dialect,
+                llmBaseURL: url,
+                llmModel: dialect == "codex" && model.isEmpty ? "default" : model,
                 llmToken: effectiveLLMTok,
                 clearLLMToken: clearLLMToken,
                 virtualCursor: virtualCursorEnabled,
@@ -388,18 +402,19 @@ final class MiniSkydiveViewModel: ObservableObject {
             self.isSavingConfig = false
             switch result {
             case .success(let updated):
-                self.llmDialect = updated.llmDialect
-                self.llmBaseURL = updated.llmBaseURL
-                self.llmModel = updated.llmModel
+                self.loadModelSettings(updated)
                 self.virtualCursorEnabled = updated.virtualCursor
                 self.asrMode = updated.asrMode
                 self.asrEndpoint = updated.asrEndpoint
                 self.asrModel = updated.asrModel
-                self.hasSavedLLMToken = updated.llmHasToken
                 self.hasSavedASRToken = updated.asrHasToken
                 self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
-                self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
-                self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
+                if usesCodex {
+                    defaults.set(codexModel, forKey: "ms.saved.codexModel")
+                } else {
+                    defaults.set(llmBaseURL, forKey: "ms.saved.llmBaseURL")
+                    defaults.set(llmModel, forKey: "ms.saved.llmModel")
+                }
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
                 self.defaults.set(updated.asrEndpoint, forKey: "ms.saved.asrEndpoint")
                 self.defaults.set(updated.asrModel, forKey: "ms.saved.asrModel")

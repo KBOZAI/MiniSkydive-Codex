@@ -1,3 +1,36 @@
+# MiniSkydive for Codex
+
+[简体中文](README.zh-CN.md) · [Upstream MiniSkydive](https://github.com/MiG-NJU/MiniSkydive)
+
+This fork adds **Codex (ChatGPT)** to the macOS app. Speak through local SenseVoice-Small, then use the Codex CLI signed in with ChatGPT for visual decisions and verification. Both use your plan's Codex allowance. No API key is required with local speech.
+
+### Run on macOS
+
+Use macOS 14+, Xcode Command Line Tools, Python 3.11+ or uv, and the [official Codex CLI](https://github.com/openai/codex). Tested with CLI 0.179 and 0.180. Quit any older MiniSkydive instance and its local service first.
+
+```sh
+git clone https://github.com/KBOZAI/MiniSkydive-Codex.git
+cd MiniSkydive-Codex
+codex login status
+# If needed, run codex login and choose Sign in with ChatGPT.
+./install.sh
+open app/build/MiniSkydive.app
+```
+
+1. In **Settings → API & Model → Protocol**, select **Codex (ChatGPT)**. Leave the model blank to follow the CLI default or enter a vision model available on your plan, e.g. `gpt-6.1-terra`.
+2. Select **Local** for speech and click **Save & Apply**. The first local transcription may download model weights. For a dry run, switch off **Allow desktop control (Drive mode)** in General before testing. Press **Esc** to interrupt.
+3. For a backend-only run, use `.venv/bin/skydive-agent serve --dialect codex --asr-mode local --dry-run`.
+
+**Privacy and usage.** Local audio stays on the device. Screenshots, transcribed requests and relevant history go to Codex. MiniSkydive also archives session history locally. The app checks for ChatGPT login and an isolated thread with no Codex tools before sending frames. MiniSkydive handles desktop input and disables its shell action in this mode. A failed login does not switch to paid API inference.
+
+**Latency.** The app prepares a Codex session ahead of the first request, streams command lines as they arrive, and sends only new inputs while the conversation matches. These optimizations retain MiniSkydive's early voice handling. Latency depends on the model, network and account limits. This is not native OpenAI Skydive or Realtime audio.
+
+---
+
+## Upstream documentation
+
+The benchmarks and download badges below refer to the upstream project. For the Codex option, build this fork using the commands above.
+
 <div align="center">
   <a href="https://miniskydive.github.io"><img src="assets/banner.png" width="100%" alt="MiniSkydive — An Open-Source Exploration of OpenAI's Skydive" /></a>
   <p><strong>You Speak, I Act</strong> — An open-source Skydive style desktop agent</p>

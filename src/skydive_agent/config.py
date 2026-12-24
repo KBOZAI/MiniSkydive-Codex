@@ -71,8 +71,12 @@ class LLMConfig:
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
 
+    @property
+    def uses_codex(self) -> bool:
+        return self.dialect.strip().lower() == "codex"
+
     def api_key(self) -> str | None:
-        if self.api_key_cleared:
+        if self.uses_codex or self.api_key_cleared:
             return None
         if self.api_key_value:
             cleaned = sanitize_api_token(self.api_key_value)

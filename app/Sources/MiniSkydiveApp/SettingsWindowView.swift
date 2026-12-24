@@ -62,24 +62,21 @@ struct SettingsWindowView: View {
     private var apiTab: some View {
         Form {
             Section("Vision Reasoning LLM & Realtime API") {
-                Picker("Protocol", selection: $vm.llmDialect) {
-                    Text("HTTP VLM").tag("deepseek")
-                    Text("OpenAI Realtime").tag("openai_realtime")
-                    Text("Gemini Live").tag("gemini_live")
-                }
-                .pickerStyle(.segmented)
-                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
-                    .font(.system(.body, design: .monospaced))
-                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
-                    .font(.system(.body, design: .monospaced))
-                HStack {
-                    SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
-                        text: $vm.llmTokenInput
-                    )
-                    .font(.system(.body, design: .monospaced))
-                    if vm.hasSavedLLMToken {
-                        Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                ModelProtocolView(vm: vm)
+                if !vm.usesCodex {
+                    TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
+                        .font(.system(.body, design: .monospaced))
+                    TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
+                        .font(.system(.body, design: .monospaced))
+                    HStack {
+                        SecureField(
+                            vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                            text: $vm.llmTokenInput
+                        )
+                        .font(.system(.body, design: .monospaced))
+                        if vm.hasSavedLLMToken {
+                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                        }
                     }
                 }
             }
@@ -262,6 +259,28 @@ struct SettingsWindowView: View {
                 .frame(width: 90, alignment: .leading)
             Text(desc)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct ModelProtocolView: View {
+    @ObservedObject var vm: MiniSkydiveViewModel
+
+    var body: some View {
+        Picker("Protocol", selection: $vm.llmDialect) {
+            Text("HTTP VLM").tag("deepseek")
+            Text("Codex (ChatGPT)").tag("codex")
+            Text("OpenAI Realtime").tag("openai_realtime")
+            Text("Gemini Live").tag("gemini_live")
+        }
+        .pickerStyle(.menu)
+        if vm.usesCodex {
+            TextField("Codex model (leave blank for CLI default)", text: $vm.codexModel)
+                .font(.system(.body, design: .monospaced))
+            Text("Run `codex login` in Terminal and sign in with ChatGPT. Screenshots and instructions go to Codex and count toward your plan. Choose Local to transcribe speech on this Mac.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

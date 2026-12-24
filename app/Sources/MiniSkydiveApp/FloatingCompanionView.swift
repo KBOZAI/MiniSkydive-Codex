@@ -542,7 +542,7 @@ struct FloatingCompanionView: View {
     private var apiDrawerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("OPEN API CONFIGURATION")
+                Text("MODEL SETTINGS")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
@@ -560,33 +560,37 @@ struct FloatingCompanionView: View {
                 .padding(.leading, 4)
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                GridRow {
-                    Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
-                }
-                GridRow {
-                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    TextField("your-vision-model", text: $vm.llmModel)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
-                }
-                GridRow {
-                    Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    HStack(spacing: 6) {
-                        SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+            ModelProtocolView(vm: vm)
+                .controlSize(.small)
+            if !vm.usesCodex {
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                    GridRow {
+                        Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
-                        if vm.hasSavedLLMToken {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MSDesign.emerald)
-                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .buttonStyle(.plain)
+                    }
+                    GridRow {
+                        Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        TextField("your-vision-model", text: $vm.llmModel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    GridRow {
+                        Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                            if vm.hasSavedLLMToken {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MSDesign.emerald)
+                                Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .buttonStyle(.plain)
+                            }
                         }
                     }
                 }

@@ -846,7 +846,7 @@ class SkyDiveRuntime:
         """After model output finishes & window rolled over, warm-prefill the new compacted prefix in background."""
         if not self.cfg.context.prefill_on_rollover or not self.memory.needs_prefill:
             return
-        if not hasattr(self.llm, "prefill_cache"):
+        if self.cfg.llm.uses_codex or not hasattr(self.llm, "prefill_cache"):
             return
         if self._prefill_task is not None and not self._prefill_task.done():
             return
@@ -1649,7 +1649,7 @@ class SkyDiveRuntime:
                         recall_req = parse_recall_directive(decision.next_action_plan)
                         bash_cmd = (
                             parse_bash_directive(decision.next_action_plan)
-                            if (recall_req is None and self.cfg.agent.allow_slow_bash)
+                            if (recall_req is None and self.cfg.agent.allow_slow_bash and not self.cfg.llm.uses_codex)
                             else None
                         )
                         if recall_req is None and bash_cmd is None:

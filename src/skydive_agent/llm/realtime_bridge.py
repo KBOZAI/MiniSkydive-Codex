@@ -33,6 +33,8 @@ def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
     model = (cfg.model or "").strip().lower()
     url = (cfg.base_url or "").strip().lower()
 
+    if dialect == "codex":  # Ignore any previous Realtime URL after switching providers.
+        return None
     if dialect in ("gemini_live", "gemini-live"):
         return "gemini_live"
     if dialect in ("openai_realtime", "openai-realtime", "realtime"):

@@ -32,6 +32,7 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm.client import UnifiedDualModeLLM
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
@@ -263,6 +264,17 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+        dialect = llm_in.get("dialect")
+        if isinstance(dialect, str) and dialect.strip():
+            use_codex = dialect.strip().lower() == "codex"
+            if use_codex != rt.cfg.llm.uses_codex:
+                # A running task must not keep sending frames to a newly selected provider.
+                for current in all_rts:
+                    await current.stop_current(reason="provider_change")
+                    if isinstance(current.llm, UnifiedDualModeLLM):
+                        await current.llm.codex.close()
+                if use_codex and not llm_in.get("model"):
+                    llm_in["model"] = "default"
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in

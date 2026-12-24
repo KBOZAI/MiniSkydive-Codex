@@ -39,6 +39,7 @@ from ..actions.executor import (
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
+from ..llm.client import UnifiedDualModeLLM
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
@@ -641,7 +642,13 @@ class SkydiveAppSession:
     def _realtime_active(self) -> bool:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
+    def _warm_codex(self) -> None:
+        llm = self.runtime.llm
+        if isinstance(llm, UnifiedDualModeLLM) and llm.cfg.uses_codex:
+            llm.codex.prewarm(self.runtime.memory.system_prompt)
+
     async def notify_config_updated(self) -> None:
+        self._warm_codex()
         if self._realtime is not None:
             await self._realtime.on_config_updated()
 
@@ -1254,6 +1261,7 @@ class SkydiveAppSession:
             return
 
         if etype == "session.create":
+            self._warm_codex()
             modes = d.get("modes") or []
             displays = d.get("displays") or []
             self.modes = MODES.intersection(modes) | {"drive", "dry-run"}
