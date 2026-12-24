@@ -1332,3 +1332,41 @@ def test_watch_metadata_resolves_its_frame_not_the_latest_frame(tmp_path):
         assert session._maybe_trigger_screen_watch.await_count == 1
 
     asyncio.run(check())
+
+
+def test_codex_macos_editor_dispatch_once_and_guard_followups(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    async def check():
+        cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(dry_run=False, device_target="macos"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.llm.dialect = "codex"
+        session = SkydiveAppSession(None, SkyDiveRuntime(cfg, llm=StubLLM(), asr=MockASR()))
+        monkeypatch.setattr("skydive_agent.api.skydive_session.sys", Mock(platform="darwin"))
+        session.mode = "drive"
+        session.drive_consent = True
+        session.emit = session.set_label = AsyncMock()
+        session.request_cmd = AsyncMock(return_value={"ok": True})
+        frame = session.latest_app_frame = ScreenFrame(b"frame", 800, 600, seq=1)
+        ex = session._wire_executor
+        edit = ex._local_macos.edit_focused_text = Mock(side_effect=[True, RuntimeError("partial"), False, False])
+        cmd = ActionCommand("type", {"text": "文字"}, 'type "文字"')
+        assert (await ex.execute(cmd, frame)).ok
+        assert not (await ex.execute(cmd, frame)).ok
+        assert edit.call_count == 2
+        guard = ex.form_guard()
+        guard.editor = object()
+        guard.wait_for_focus = Mock()
+        assert not (await ex.execute_form_step(cmd, frame, guard, False)).ok
+        assert not (await ex.execute_form_step(cmd, frame, guard, False)).ok
+        assert edit.call_count == 3
+        session.request_cmd.assert_not_awaited()
+        # Only an ordinary, non-batched edit with no matching editor may use the app.
+        assert (await ex.execute(cmd, frame)).ok
+        session.request_cmd.assert_awaited_once()
+        session.mode = "dry-run"
+        assert ex.form_guard() is None
+        assert (await ex.execute(cmd, frame)).simulated
+        assert edit.call_count == 4
+
+    asyncio.run(check())

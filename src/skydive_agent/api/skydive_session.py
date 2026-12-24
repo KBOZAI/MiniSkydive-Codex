@@ -30,6 +30,7 @@ from ..actions.esc_monitor import GlobalEscMonitor
 from ..actions.executor import (
     ActionExecutor,
     MacOSExecutor,
+    MacOSFormGuard,
     _catmull_rom_smooth,
     capture_macos_screen,
     capture_platform_screen,
@@ -327,7 +328,38 @@ class _SkydiveWireExecutor:
             self._alt_executors[key] = ex
         return ex
 
-    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+    def _mac_codex_drive(self) -> bool:
+        s = self._session
+        return (sys.platform == "darwin" and s.mode == "drive" and s.drive_consent and s._resolved_target() == "macos"
+                and s.runtime.cfg.llm.uses_codex and s.latest_app_frame is not None)
+
+    def form_guard(self) -> MacOSFormGuard | None:
+        if self._mac_codex_drive() and self._session.runtime.cfg.agent.coord_space == "pixel":
+            return MacOSFormGuard(self._session.display_id)
+        return None
+
+    async def execute_form_step(self, cmd: ActionCommand, frame: ScreenFrame | None,
+                                guard: MacOSFormGuard, first: bool) -> ActionResult:
+        # A single initial click still works in apps without accessible form controls.
+        # Every additional command needs positive identification in the original window.
+        if self._mac_codex_drive() and frame and self._session.display_id == guard.display:
+            if cmd.verb == "click" and (first or guard.window is not None):
+                try:
+                    matched = await asyncio.to_thread(guard.hit, cmd, frame)
+                except Exception:
+                    matched = False
+                if first or matched:
+                    return await self.execute(cmd, frame)
+            elif cmd.verb == "type" and guard.editor is not None:
+                field, guard.editor = guard.editor, None
+                rt = self._session.runtime
+                await asyncio.to_thread(guard.wait_for_focus, field, rt.cfg.agent.post_action_settle_ms / 1000)
+                if rt._live_speech_event.is_set() or not rt._resume_event.is_set() or not self._mac_codex_drive():
+                    return ActionResult(command=cmd, ok=False, error="Form entry interrupted.")
+                return await self.execute(cmd, frame, expected_field=field)
+        return ActionResult(command=cmd, ok=False, error="Form changed or control unverified. Recheck the screen.")
+
+    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, expected_field: Any = None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
@@ -485,7 +517,18 @@ class _SkydiveWireExecutor:
                 )
 
         t_dispatch = time.perf_counter()
-        reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
+        reply = None
+        if self._mac_codex_drive() and verb in {"type", "press", "hotkey"}:
+            try:
+                if await asyncio.to_thread(self._local_macos.edit_focused_text, cmd, expected_field=expected_field):
+                    reply = {"ok": True}
+                    print(f"[INPUT] Focused editor handled {verb}", flush=True)
+            except Exception as exc:
+                reply = {"ok": False, "error": f"Editor input failed: {exc}"}
+        if reply is None and expected_field is not None:
+            reply = {"ok": False, "error": "No matching empty focused field. Recheck the screen."}
+        if reply is None:
+            reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
         ack_ms = round((time.perf_counter() - t_dispatch) * 1000.0, 1)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = bool(reply and reply.get("ok") is True)

@@ -1430,3 +1430,20 @@ def test_task_summary_includes_total_steps(tmp_path):
     assert res["status"] == "completed"
     assert res["total_steps"] == 1
     assert len(res["steps"]) == 1
+
+
+def test_stream_feedback_only_reuses_new_post_action_frames(tmp_path):
+    async def check():
+        rt = SkyDiveRuntime(AppConfig(vad=VADConfig(backend="energy")), llm=object(),
+                            asr=MockASR(), history=HistoryStore(tmp_path, session_id="stream-feedback"))
+        now = time.time()
+        old = ScreenFrame(_fresh_jpeg((20, 30, 40)), 320, 180, seq=1, ts=now - 0.2)
+        rt.push_live_stream_update(frame=old)
+        assert await rt._stream_feedback("after", now - 0.15, 0.1) is None
+        new = ScreenFrame(_fresh_jpeg((0, 40, 20)), 320, 180, seq=2)
+        rt.push_live_stream_update(frame=new)
+        saved = await rt._stream_feedback("after", now - 0.15, 0.1)
+        assert saved.jpeg_bytes == new.jpeg_bytes
+        assert not rt._live_stream_frames
+
+    asyncio.run(check())

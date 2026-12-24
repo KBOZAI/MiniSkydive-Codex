@@ -229,6 +229,71 @@ class CallbackExecutor:
         return await self._fn(cmd, frame)
 
 
+class MacOSFormGuard:
+    """One streamed group of independent, visible controls in a single front window."""
+
+    def __init__(self, display: int) -> None:
+        self.display = display
+        self.window = None
+        self.editor = None
+        self.button = False
+        self.seen: list[Any] = []
+
+    def hit(self, cmd: ActionCommand, frame: ScreenFrame) -> bool:
+        import ApplicationServices as ax
+        import Quartz
+        from AppKit import NSWorkspace
+
+        if cmd.args.get("button", "left") != "left" or not ax.AXIsProcessTrusted():
+            return False
+        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if not front:
+            return False
+        app = ax.AXUIElementCreateApplication(front.processIdentifier())
+        err, window = ax.AXUIElementCopyAttributeValue(app, ax.kAXFocusedWindowAttribute, None)
+        if err or window is None or (self.window is not None and window != self.window):
+            return False
+        b = Quartz.CGDisplayBounds(self.display or Quartz.CGMainDisplayID())
+        x, y = coords_to_logical(cmd.args["x"], cmd.args["y"], frame=frame,
+                                 bounds=(b.origin.x, b.origin.y, b.size.width, b.size.height))
+        err, el = ax.AXUIElementCopyElementAtPosition(ax.AXUIElementCreateSystemWide(), x, y, None)
+        if err or el is None or el in self.seen:
+            return False
+        _, owner = ax.AXUIElementCopyAttributeValue(el, ax.kAXWindowAttribute, None)
+        _, role = ax.AXUIElementCopyAttributeValue(el, ax.kAXRoleAttribute, None)
+        _, enabled = ax.AXUIElementCopyAttributeValue(el, ax.kAXEnabledAttribute, None)
+        if owner != window or not enabled:
+            return False
+        self.editor = None
+        self.button = role == ax.kAXButtonRole
+        if role == ax.kAXTextFieldRole:
+            _, subrole = ax.AXUIElementCopyAttributeValue(el, ax.kAXSubroleAttribute, None)
+            if subrole == ax.kAXSecureTextFieldSubrole:
+                return False
+            self.editor = el
+        elif role in (ax.kAXRadioButtonRole, ax.kAXCheckBoxRole):
+            err, value = ax.AXUIElementCopyAttributeValue(el, ax.kAXValueAttribute, None)
+            if err or value != 0:
+                return False
+        else:
+            return False
+        self.window = window
+        self.seen.append(el)
+        return True
+
+    @staticmethod
+    def wait_for_focus(field: Any, timeout: float) -> None:
+        """Mouse-up can be acknowledged before the target app processes the focus change."""
+        import ApplicationServices as ax
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            err, focused = ax.AXUIElementCopyAttributeValue(field, ax.kAXFocusedAttribute, None)
+            if err or focused:
+                return
+            time.sleep(0.012)
+
+
 class MacOSExecutor:
     """Real macOS Quartz + `open -a` computer-use executor (Retina-safe, Unicode/CJK-safe)."""
 
@@ -565,7 +630,55 @@ class MacOSExecutor:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
             time.sleep(0.008)
 
-    def _press_keys_sync(self, keys: list[str]) -> None:
+    def edit_focused_text(self, cmd: ActionCommand, *, expected_field: Any = None) -> bool:
+        """Handle an edit once, in the frontmost app. False means nothing was sent."""
+        import ApplicationServices as ax
+        from AppKit import NSWorkspace
+
+        keys = [k.lower() for k in cmd.args.get("keys", [])]
+        if cmd.verb != "type" and (not keys or set(keys) & {"cmd", "command", "ctrl", "control"}):
+            return False  # Keep application and system shortcuts on their normal path.
+        if not ax.AXIsProcessTrusted():
+            return False
+        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if not front:
+            return False
+        pid = front.processIdentifier()
+        app = ax.AXUIElementCreateApplication(pid)
+        err, field = ax.AXUIElementCopyAttributeValue(app, ax.kAXFocusedUIElementAttribute, None)
+        if err or not field:
+            return False
+        _, role = ax.AXUIElementCopyAttributeValue(field, ax.kAXRoleAttribute, None)
+        if role not in (ax.kAXTextFieldRole, ax.kAXTextAreaRole, ax.kAXComboBoxRole):
+            return False
+        _, subrole = ax.AXUIElementCopyAttributeValue(field, ax.kAXSubroleAttribute, None)
+        if subrole == ax.kAXSecureTextFieldSubrole:
+            return False
+        if expected_field is not None:
+            if field != expected_field or not cmd.args["text"].isprintable():
+                return False
+            err, value = ax.AXUIElementCopyAttributeValue(field, ax.kAXValueAttribute, None)
+            if err or value != "":
+                return False
+        if cmd.verb == "type":
+            import Quartz
+
+            # Deliver one Unicode key pair to the editor's app rather than the global HID tap.
+            # Split on code point boundaries. Quartz measures lengths in UTF-16 units.
+            text = cmd.args["text"]
+            for i in range(0, len(text), 10):
+                chunk = text[i:i + 10]
+                down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+                up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+                Quartz.CGEventKeyboardSetUnicodeString(down, len(chunk.encode("utf-16-le")) // 2, chunk)
+                for event in (down, up):
+                    Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+                    Quartz.CGEventPostToPid(pid, event)
+        else:
+            self._press_keys_sync(keys, pid=pid)
+        return True
+
+    def _press_keys_sync(self, keys: list[str], *, pid: int | None = None) -> None:
         import Quartz
 
         flag_map = {
@@ -594,13 +707,19 @@ class MacOSExecutor:
         Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         if flags:
             Quartz.CGEventSetFlags(down, flags)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        if pid is not None:
+            Quartz.CGEventPostToPid(pid, down)
+        else:
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
         time.sleep(0.02)
         up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
         Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         if flags:
             Quartz.CGEventSetFlags(up, flags)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        if pid is not None:
+            Quartz.CGEventPostToPid(pid, up)
+        else:
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
 
 
 def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:

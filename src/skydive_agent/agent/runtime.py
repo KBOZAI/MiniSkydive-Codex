@@ -49,6 +49,13 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+_FORM_OUTPUT = (
+    "Guarded form entry is available. For a visible form, stream ALL independent entries now, "
+    "up to 8 command lines. For each empty text field emit `click X Y` then `type \"value\"` on the next line. "
+    "Click directly on the center of each required unchecked radio or checkbox, not its label. "
+    "Stop BEFORE any button, navigation, or submission. Inspect the next screenshot first. "
+    "For all other actions: " + _FAST_OUTPUT
+)
 
 
 class SkyDiveRuntime:
@@ -456,6 +463,27 @@ class SkyDiveRuntime:
         self._latest_frame = saved
         self._notify_frame_sync(saved, label)
         return saved
+
+    async def _stream_feedback(self, label: str, finished_at: float, settle: float) -> ScreenFrame | None:
+        """Use changed frames arriving during Codex turn completion or the UI settling interval."""
+        earliest = finished_at + min(0.09, settle)
+        deadline = finished_at + settle
+        while not self._live_speech_event.is_set():
+            now = time.time()
+            if self._live_stream_frames:
+                latest = self._live_stream_frames[-1]
+                if latest.ts >= earliest and now - latest.ts < 0.25:
+                    self._live_stream_frames.clear()
+                    print(f"[SCREEN] Stream feedback ({label})", flush=True)
+                    return self._store_captured_frame(latest, label)
+            if now >= deadline:
+                break
+            self._live_stream_event.clear()
+            try:
+                await asyncio.wait_for(self._live_stream_event.wait(), timeout=deadline - now)
+            except TimeoutError:
+                break
+        return None
 
     async def _capture_post_action_frame(
         self,
@@ -995,6 +1023,9 @@ class SkyDiveRuntime:
                 tracker = TargetTracker(limit)
         next_click: ActionCommand | None = None
         local_count = 0
+        form_factory = (getattr(self.executor, "form_guard", None)
+                        if self.cfg.llm.uses_codex and not self.cfg.agent.dry_run
+                        and source in ("voice", "text") and not proactive_watch and not early_partial else None)
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1030,6 +1061,8 @@ class SkyDiveRuntime:
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
                 pin_turn = False
+                form = form_factory() if form_factory and not local_click else None
+                output_rule = _FORM_OUTPUT if form else _FAST_OUTPUT
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
@@ -1090,7 +1123,7 @@ class SkyDiveRuntime:
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                 elif step == 1:
                     attach_frame = initial_frame
@@ -1100,7 +1133,7 @@ class SkyDiveRuntime:
                         f"New user request ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                 elif not from_reflect:
                     # Fast closed-loop continuation: feed the freshly captured post-action screenshot
@@ -1146,7 +1179,7 @@ class SkyDiveRuntime:
                         f"{post_action_stale_note}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                     pending_fast_summary = ""
                 else:
@@ -1246,6 +1279,14 @@ class SkyDiveRuntime:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
+                        first_verb = step_results[0].command.verb if step_results else cmd.verb
+                        form_step = form and first_verb == "click"
+                        if form and step_results and first_verb in {"click", "type", "press", "hotkey"} and (
+                            not form_step or not step_results[-1].ok or len(step_results) >= 8
+                            or cmd.verb not in {"click", "type"}
+                            or self._live_speech_event.is_set() or not self._resume_event.is_set()
+                        ):
+                            return
                         if local_click and (not self._resume_event.is_set() or self._live_speech_event.is_set()):
                             continue
                         if not self._resume_event.is_set():
@@ -1297,6 +1338,8 @@ class SkyDiveRuntime:
                                 ok=True,
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
+                        elif form_step:
+                            res = await self.executor.execute_form_step(cmd, self._latest_frame, form, not step_results)
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
@@ -1428,16 +1471,21 @@ class SkyDiveRuntime:
                          and not step_results[0].simulated and step_results[0].command.verb == "click"
                          and step_results[0].command.args.get("button", "left") == "left" else None)
                 settle = self.cfg.agent.post_action_settle_ms / 1000.0
-                if had_gui_action and not is_pure_wait and settle > 0 and not self.cfg.agent.dry_run:
-                    # Allow the full transition delay until a moving shape is confirmed.
-                    await asyncio.sleep(min(settle, 0.09) if local_click else settle)
-
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
+                if had_gui_action and not is_pure_wait and settle > 0 and not self.cfg.agent.dry_run:
+                    if form and tracker is None and step_results[-1].command.verb in {"click", "type", "press", "hotkey"}:
+                        # A button's mouse-up can precede navigation by several display frames.
+                        # Let the actual transition wake us instead of pulling the same button again.
+                        if click and form.button:
+                            settle += self.cfg.agent.post_action_fresh_timeout_ms / 1000.0
+                        post_frame = await self._stream_feedback(f"after_step_{step}", step_results[-1].finished_at, settle)
+                    else:
+                        await asyncio.sleep(min(settle, 0.09) if local_click else settle)
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
                     if is_pure_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
-                    else:
+                    elif post_frame is None:
                         post_frame, post_frame_fresh = await self._capture_post_action_frame(
                             f"after_step_{step}",
                             fresh_after=time.time(),

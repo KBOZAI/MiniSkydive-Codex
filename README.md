@@ -25,6 +25,8 @@ open app/build/MiniSkydive.app
 
 **Latency.** The app prepares a Codex session ahead of the first request, streams command lines as they arrive, and sends only new inputs while the conversation matches. These optimizations retain MiniSkydive's early voice handling. Latency depends on the model, network and account limits. This is not native OpenAI Skydive or Realtime audio.
 
+**Mac forms.** In Codex Drive mode, the app uses changes from the local screen stream and requests a fresh screenshot when needed. Codex receives still images and transcripts in turns. On accessible forms the app can execute up to eight commands in one turn for visible blank text fields, radio buttons and checkboxes in the same window. It checks focus before typing, stops the group if a control cannot be verified and reviews the screen before submission.
+
 **Repeated clicks.** For a bounded request such as “Click each new green circle 8 times” on macOS, Codex locates the first targets. Once two successive clicks confirm the same solid shape has moved, the app can track it locally in fresh screenshots. Ambiguous frames go back to Codex. Periodic reviews and Esc still apply. Use this only for simple shapes. Tracking cannot evaluate labels or complex stop conditions. To have Codex decide every click, set `codex_track_targets = false` under `[agent]` in `config.toml` and restart the backend.
 
 ---
