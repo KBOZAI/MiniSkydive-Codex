@@ -95,6 +95,27 @@ def test_fast_and_slow_calls_achieve_100_percent_kv_cache_prefix_match_and_persi
     assert len(list(history.frames_dir.glob("*.jpg"))) >= 3
 
 
+def test_codex_compaction_replays_recent_images_and_keeps_text(tmp_path):
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.llm.dialect = "codex"
+    llm = PrefixRecordingLLM()
+
+    def frame(seq):
+        return ScreenFrame(f"image-{seq}".encode(), 1280, 720, seq=seq)
+
+    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), frame_provider=frame,
+                        history=HistoryStore(tmp_path, session_id="compact"))
+    for i in range(20):
+        rt.memory.append_user(f"Prior step {i}", frame=frame(i))
+        rt.memory.append_assistant("wait 100")
+    rt.memory.set_server_max_model_len(36000)
+    asyncio.run(rt.submit_text("search hello", wait=True))
+    first = llm.calls[0][1]
+    assert "Prior step 14" in str(first) and "[archived img seq=14" in str(first)
+    assert str(first).count("data:image/") == 3
+    assert llm.calls[1][1][:len(first)] == first
+
+
 def test_short_window_10_screenshots_zero_eviction_100_percent_prefix_hit():
     """Proves pure window-size management guarantees 100% KV-cache prefix hit across
     10+ multimodal turns inside 32K (never prematurely stripping images at step 4)."""

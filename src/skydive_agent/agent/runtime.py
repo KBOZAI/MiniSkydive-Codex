@@ -468,6 +468,14 @@ class SkyDiveRuntime:
     async def _observe_motion(self, ms: int, *, until_changed: ScreenFrame | None = None) -> None:
         """Sample a trajectory, or wake on a changed screen without returning stale frames."""
         end = time.monotonic() + ms / 1000
+        # The screen may have changed while Codex was generating the wait command.
+        # Only an ordinary wait can use that update. An explicit observe needs a trajectory.
+        if until_changed and self._live_stream_frames:
+            latest = self._live_stream_frames[-1]
+            if (latest.ts > until_changed.ts and time.time() - latest.ts < 0.25
+                    and self._visual_diff_ratio(until_changed.jpeg_bytes, latest.jpeg_bytes) >= .003):
+                self._live_stream_frames[:] = [latest]
+                return
         while not self._cancel_event.is_set() and not self._live_speech_event.is_set():
             left = end - time.monotonic()
             if left <= 0 or not self._resume_event.is_set():
@@ -1284,6 +1292,10 @@ class SkyDiveRuntime:
                         pinned=pin_turn,
                     )
                     if evicted_fast:
+                        # Compaction already invalidated the Codex thread prefix. Limit
+                        # image replay here, never mutate the prefix on ordinary turns.
+                        if self.cfg.llm.uses_codex and not self.cfg.context.keep_initial_frame:
+                            self.memory.prune_old_images(keep_recent_frames=3)
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = self.memory.messages()
@@ -1525,7 +1537,9 @@ class SkyDiveRuntime:
                 browser_navigation = bool(form and browser_active and step_results and step_results[-1].ok
                                           and (click or action.verb in {"browser_url", "browser_search", "press"}))
                 if had_gui_action and not is_pure_wait and settle > 0 and not self.cfg.agent.dry_run:
-                    if not browser_active and form and tracker is None and step_results[-1].command.verb in {"click", "type", "press", "hotkey"}:
+                    if not browser_active and form and tracker is None and step_results[-1].command.verb in {
+                        "click", "type", "press", "hotkey", "hold", "drag", "follow",
+                    }:
                         # A button's mouse-up can precede navigation by several display frames.
                         # Let the actual transition wake us instead of pulling the same button again.
                         if click and form.button:

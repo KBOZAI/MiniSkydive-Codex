@@ -104,6 +104,12 @@ def test_motion_observation_and_ordinary_wait_use_fresh_pixels(tmp_path):
             assert len(rt._live_stream_frames) == 2
             await rt._observe_motion(500, until_changed=frame(100))
             assert [f.jpeg_bytes for f in rt._live_stream_frames] == [frame(180).jpeg_bytes]
+            # A newer changed screen arrived during inference. No pull is left.
+            before = frame(180)
+            changed = frame(280)
+            rt.push_live_stream_update(frame=changed)
+            await rt._observe_motion(500, until_changed=before)
+            assert rt._live_stream_frames == [changed]
             rt._live_speech_event.set()
             await rt._observe_motion(300)
         finally:
